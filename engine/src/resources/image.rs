@@ -97,7 +97,7 @@ impl ImageBuilder {
 	///         instance,
 	///         device,
 	///         physical_device,
-	///	    )?;
+    ///     )?;
 	/// ```
 	pub fn build(
 		self,
