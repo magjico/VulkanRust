@@ -12,6 +12,9 @@ pub struct ImageResource {
 }
 
 impl ImageResource {
+    /// ## Safety
+    /// 
+    /// The caller must ensure the device is idle.
 	#[allow(unsafe_op_in_unsafe_fn)]
     pub unsafe fn destroy(&self, device: &Device) {
 		device.destroy_image_view(self.vk_image_view, None);
@@ -90,11 +93,11 @@ impl ImageBuilder {
 	/// use crate::resources::create_image;
 	/// 
 	/// let (color_image, color_image_memory) = ImageBuilder::new()
-	/// 	.build(
-	///     	instance,
-	///     	device,
-	///     	physical_device,
-	///		)?;
+	///     .build(
+	///         instance,
+	///         device,
+	///         physical_device,
+	///	    )?;
 	/// ```
 	pub fn build(
 		self,

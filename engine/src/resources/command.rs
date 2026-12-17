@@ -3,6 +3,7 @@ use anyhow::Result;
 use vulkanalia::prelude::v1_0::*;
 
 use crate::gpu::QueueFamilyIndices;
+use crate::type_safety::DeletionQueue;
 
 //================================================
 // Command Pool
@@ -96,7 +97,7 @@ pub fn create_command_buffers(
 pub struct SetupCommand {
     pub command_buffer: vk::CommandBuffer,
     command_pool: vk::CommandPool,
-    delete_queue: Vec<Box<dyn FnOnce(&Device)>>,
+    delete_queue: DeletionQueue,
 }
 
 impl SetupCommand {
