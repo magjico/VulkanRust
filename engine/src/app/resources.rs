@@ -6,24 +6,19 @@ use vulkanalia::prelude::v1_0::*;
 
 use crate::math::Vec3;
 use crate::gpu::{
+	GraphicsPipelineBuilder,
 	Pipeline,
     GPUContext,
 };
 use crate::render::{
-	ColorAttachment,
-	CommandRecorder,
-	DepthAttachment,
-	DescriptorLayouts,
-	Descriptors,
-	Swapchain,
-	TextureData,
-	TexturesStorage,
-	create_texture_sampler,
+	BRDFLut, ColorAttachment, CommandRecorder, Cubemap, DepthAttachment, DescriptorLayouts, Descriptors, PushConstants, Swapchain, TextureData, TexturesStorage, create_texture_sampler, generate_environment, generate_irradiance, generate_lut, generate_prefiltered,
 };
 use crate::resources::{
-	UniformBuffers,
+	FrameSync,
 	GeometryBuffer,
-	FrameSync
+	SetupCommand,
+	UniformBuffers,
+	full_mip_count,
 };
 use crate::scene::{
 	Time,
@@ -37,7 +32,12 @@ use crate::scene::{
 use crate::constants::{
 	VERT,
 	FRAG,
+	SKYBOX_VERT,
+	SKYBOX_FRAG,
 	MAX_FRAMES_IN_FLIGHT,
+	ENV_CUBEMAP_SIZE,
+	IRRADIANCE_SIZE,
+	PREFILTERED_SIZE,
 };
 use crate::setup::{
 	load_gltf_models,
@@ -45,6 +45,7 @@ use crate::setup::{
 	create_default_lighting,
 	spawn_from_cesium_man_instances,
 	spawn_from_brain_stem_instance,
+	load_alps_environment,
 };
 
 /// Resources whose lifetime is tied to the swapchain.
@@ -125,11 +126,11 @@ impl SwapchainDependant {
 	#[rustfmt::skip]
 	pub fn recreate(
 		&mut self,
-		window: 			&Window,
-		device:				&Device,
-		instance:			&Instance,
-		surface:			vk::SurfaceKHR,
-		gpu:				&mut GPUContext,
+		window: 	&Window,
+		device:		&Device,
+		instance:	&Instance,
+		surface:	vk::SurfaceKHR,
+		gpu:		&mut GPUContext,
 	) -> Result<()> {
 		unsafe { self.destroy(device) };
 		*self = Self::new(window, instance, device, gpu, surface)?;
@@ -147,6 +148,10 @@ impl SwapchainDependant {
 /// - `descriptor_layouts` ( [DescriptorLayouts] ) - Layouts of the four descriptor sets, also needed to build the pipeline layout.
 /// - `descriptors` ( [Descriptors] ) - Descriptor pool and every set allocated from it.
 /// - `graphic_pipeline` ( [Pipeline] ) - Graphics pipeline and its layout, baked against the swapchain format, the depth format and the sample count.
+/// - `skybox_pipeline` ( [Pipeline] ) - Draws the environment as a background: a fullscreen triangle at the far plane, depth-tested but not depth-writing, so it only fills what the geometry left empty.
+/// - `brdf_lut` ( [BRDFLut] ) - Pre-integrated split-sum BRDF. Scene-independent, so it is generated once and never rebuilt.
+/// - `env_cubemap` ( [Cubemap] ) - The HDR panorama projected onto six faces. Sampled directly by the skybox, and convolved into the maps the IBL terms read.
+/// - `irr_cubemap` ( [Cubemap] ) - Diffuse irradiance convolved from `env_cubemap`, read by the PBR shader for the indirect diffuse term.
 /// - `uniform_buffers` ( [UniformBuffers] ) - One uniform buffer per swapchain image, so the count follows the image count.
 /// - `command_recorder` ( [CommandRecorder] ) - Command pools, command buffers, and the per-frame scratch buffers used while recording.
 /// - `geometry` ( [GeometryBuffer] ) - Vertices and indices of every loaded model, with the offsets locating each mesh.
@@ -157,19 +162,24 @@ impl SwapchainDependant {
 /// - `sync` ( [FrameSync] ) - Semaphores and fences ordering frames in flight.
 #[derive(Debug)]
 pub struct Persistent {
-	pub gpu:					GPUContext,
-	pub descriptor_layouts:		DescriptorLayouts,
-	pub descriptors:			Descriptors,
-	pub graphic_pipeline:		Pipeline,
-	pub uniform_buffers:		UniformBuffers,
-	pub command_recorder:		CommandRecorder,
-	pub geometry_buffer:		GeometryBuffer,
-	pub textures:				TexturesStorage,
-	pub texture_sampler:		vk::Sampler,
-	pub default_texture:		TextureData,
-	pub camera:					Camera,
-	pub light_buffer:			LightBuffer,
-	pub sync:					FrameSync,
+	pub gpu:						GPUContext,
+	pub descriptor_layouts:			DescriptorLayouts,
+	pub descriptors:				Descriptors,
+	pub graphic_pipeline:			Pipeline,
+	pub skybox_pipeline:			Pipeline,
+	pub brdf_lut:					BRDFLut,
+	pub env_cubemap:				Cubemap,
+	pub irr_cubemap:				Cubemap,
+	pub pre_cubemap:				Cubemap,
+	pub uniform_buffers:			UniformBuffers,
+	pub command_recorder:			CommandRecorder,
+	pub geometry_buffer:			GeometryBuffer,
+	pub textures:					TexturesStorage,
+	pub texture_sampler:			vk::Sampler,
+	pub default_texture:			TextureData,
+	pub camera:						Camera,
+	pub light_buffer:				LightBuffer,
+	pub sync:						FrameSync,
 }
 
 impl Persistent {
@@ -182,18 +192,37 @@ impl Persistent {
 		descriptor_layouts:		DescriptorLayouts,
 	) -> Result<Self> {
 		let swapchain_images_count = transient.swapchain.vk_images.len();
+		let push_constant_ranges = &PushConstants::get_ranges();
 
-		let graphic_pipeline = Pipeline::new(
-			device,
+		let graphic_pipeline = GraphicsPipelineBuilder::new(
 			&[
 				(VERT, vk::ShaderStageFlags::VERTEX),
 				(FRAG, vk::ShaderStageFlags::FRAGMENT),
 			],
+			descriptor_layouts.pbr_slice(),
+			transient.swapchain.vk_format,
+			transient.depth_attachment.vk_format
+		)
+			.samples(gpu.max_msaa_samples)
+			.min_sample_shading(0.2)
+			.alpha_blending_enabled(true)
+			.push_constants(push_constant_ranges)
+			.build(device)?;
+
+		let skybox_pipeline = Pipeline::graphics_builder(
+			&[
+				(SKYBOX_VERT, vk::ShaderStageFlags::VERTEX),
+				(SKYBOX_FRAG, vk::ShaderStageFlags::FRAGMENT),
+			],
+			&[descriptor_layouts.global(), descriptor_layouts.skybox()],
 			transient.swapchain.vk_format,
 			transient.depth_attachment.vk_format,
-			gpu.max_msaa_samples,
-			descriptor_layouts.as_slice()
-		)?;
+		)
+			.samples(gpu.max_msaa_samples)
+			.cull_mode(vk::CullModeFlags::NONE)
+			.read_vertex_input(false)
+			.depth_read_only()
+			.build(device)?;
 
 		let uniform_buffers = UniformBuffers::new(
             instance,
@@ -208,6 +237,11 @@ impl Persistent {
 			swapchain_images_count
 		)?;
 
+		let mut setup = SetupCommand::new(
+			device,
+			gpu.queue_family_indices.get2(vk::QueueFlags::GRAPHICS)?
+		)?;
+
 		let mut models = ModelsStorage::new();
 		let mut textures = TexturesStorage::new();
 		let mut model_registry = ModelRegistry::new();
@@ -216,8 +250,7 @@ impl Persistent {
 			device,
 			instance,
 			gpu.physical_device,
-			command_recorder.setup_command_buffer,
-			gpu.graphics_queue,
+			&mut setup,
 			&mut models,
 			&mut textures,
 			&mut model_registry
@@ -229,8 +262,7 @@ impl Persistent {
 			instance,
 			device,
 			gpu.physical_device,
-			command_recorder.setup_command_buffer,
-			gpu.graphics_queue
+			&mut setup
 		)?;
 
 		let geometry_buffer = GeometryBuffer::new(
@@ -238,9 +270,66 @@ impl Persistent {
 			device,
 			gpu.physical_device,
 			&models,
-			command_recorder.setup_command_buffer,
-			gpu.graphics_queue
+			&mut setup,
 		)?;
+
+		let brdf_lut = BRDFLut::new(
+			instance,
+			device,
+			gpu.physical_device
+		)?;
+		generate_lut(device, &mut setup, &brdf_lut)?;
+
+		let sky_env = load_alps_environment()?;
+
+		let env_cubemap = Cubemap::new(
+			instance,
+			device,
+			gpu.physical_device,
+			ENV_CUBEMAP_SIZE,
+			full_mip_count(ENV_CUBEMAP_SIZE, ENV_CUBEMAP_SIZE),
+		)?;
+		generate_environment(
+			instance,
+			device,
+			gpu.physical_device,
+			&env_cubemap,
+			&mut setup,
+			&sky_env,
+			texture_sampler
+		)?;
+
+		let irr_cubemap = Cubemap::new(
+			instance,
+			device,
+			gpu.physical_device,
+			IRRADIANCE_SIZE,
+			1,
+		)?;
+		generate_irradiance(
+			device,
+			&env_cubemap,
+			&irr_cubemap,
+			&mut setup,
+			texture_sampler
+		)?;
+
+		let pre_cubemap = Cubemap::new(
+			instance,
+			device,
+			gpu.physical_device,
+			PREFILTERED_SIZE,
+			full_mip_count(PREFILTERED_SIZE, PREFILTERED_SIZE)
+		)?;
+		generate_prefiltered(
+			device,
+			&mut setup,
+			&env_cubemap,
+			&pre_cubemap,
+			texture_sampler
+		)?;
+
+		setup.flush(device, gpu.graphics_queue)?;
 
 		let light_buffer = create_default_lighting(
 			instance,
@@ -258,6 +347,10 @@ impl Persistent {
 			texture_sampler,
 			&models,
 			&light_buffer,
+			env_cubemap.resource.vk_image_view,
+			irr_cubemap.resource.vk_image_view,
+			pre_cubemap.resource.vk_image_view,
+			brdf_lut.0.vk_image_view,
 			swapchain_images_count
 		)?;
 
@@ -287,6 +380,11 @@ impl Persistent {
 			descriptor_layouts,
 			descriptors,
 			graphic_pipeline,
+			skybox_pipeline,
+			brdf_lut,
+			env_cubemap,
+			irr_cubemap,
+			pre_cubemap,
 			uniform_buffers,
 			command_recorder,
 			geometry_buffer,
@@ -307,6 +405,11 @@ impl Persistent {
     pub unsafe fn destroy(&self, device: &Device) {
 		self.uniform_buffers.destroy(device);
 		self.graphic_pipeline.destroy(device);
+		self.skybox_pipeline.destroy(device);
+		self.env_cubemap.destroy(device);
+		self.irr_cubemap.destroy(device);
+		self.pre_cubemap.destroy(device);
+		self.brdf_lut.destroy(device);
 		self.textures.destroy(device);
 		device.destroy_sampler(self.texture_sampler, None);
 		self.default_texture.destroy(device);

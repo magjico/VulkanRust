@@ -4,6 +4,7 @@ mod swapchain;
 mod recorder;
 mod attachment;
 mod descriptor;
+mod ibl;
 
 pub use texture::create_texture_image;
 pub use texture::create_texture_sampler;
@@ -28,3 +29,12 @@ pub use attachment::DepthAttachment;
 
 pub use descriptor::DescriptorLayouts;
 pub use descriptor::Descriptors;
+pub use descriptor::create_storage_image_descriptor_set;
+pub use descriptor::create_image_to_image_descriptor_set;
+
+pub use ibl::BRDFLut;
+pub use ibl::Cubemap;
+pub use ibl::generate_lut;
+pub use ibl::generate_environment;
+pub use ibl::generate_irradiance;
+pub use ibl::generate_prefiltered;

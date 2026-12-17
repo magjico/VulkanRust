@@ -6,9 +6,12 @@ use anyhow::{Result, anyhow};
 use vulkanalia::prelude::v1_0::*;
 
 use crate::resources::{
-    create_image, create_image_view, transition_image_layout,
+    SetupCommand,
+    ImageBuilder,
+    create_image_view,
+    transition_image_layout,
     create_buffer,
-    begin_setup_command_buffer, flush_setup_command_buffer,
+    destroy_buffers,
 };
 use crate::ops::copy_buffer_to_image;
 use crate::type_safety::TextureId;
@@ -114,8 +117,7 @@ pub fn create_texture_image(
     instance: &Instance,
     device: &Device,
     physical_device: vk::PhysicalDevice,
-    setup_command_buffer: vk::CommandBuffer,
-    graphics_queue: vk::Queue,
+    setup: &mut SetupCommand,
     texture_extent: vk::Extent3D,
     mip_levels: u32,
     pixels: &[u8],
@@ -144,26 +146,19 @@ pub fn create_texture_image(
         device.unmap_memory(staging_buffer_memory);
     }
 
-	let (texture_image, texture_image_memory) = create_image(
-        instance,
-        device,
-        physical_device,
-        texture_extent,
-        mip_levels,
-		vk::SampleCountFlags::_1,
-        format,
-        vk::ImageTiling::OPTIMAL,
-        vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::TRANSFER_SRC,
-        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    )?;
-
-    begin_setup_command_buffer(device, setup_command_buffer)?;
+	let (texture_image, texture_image_memory) = ImageBuilder::new(
+            texture_extent,
+            format,
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .mip_levels(mip_levels)
+        .build(instance, device, physical_device)?;
 
 	transition_image_layout(
 		device,
-		setup_command_buffer,
+		setup.command_buffer,
 		texture_image,
 		vk::ImageLayout::UNDEFINED,
 		vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -172,7 +167,7 @@ pub fn create_texture_image(
 
 	copy_buffer_to_image(
 		device,
-		setup_command_buffer,
+		setup.command_buffer,
 		staging_buffer,
 		texture_image,
 		texture_extent.width,
@@ -183,20 +178,18 @@ pub fn create_texture_image(
 		instance,
 		device,
 		physical_device,
-        setup_command_buffer,
+        setup.command_buffer,
 		texture_image,
-		vk::Format::R8G8B8A8_SRGB,
+		format,
 		texture_extent.width,
 		texture_extent.height, 
-		mip_levels
+		mip_levels,
+        1
 	)?;
 
-    flush_setup_command_buffer(device, setup_command_buffer, graphics_queue)?;
-
-    unsafe {
-        device.destroy_buffer(staging_buffer, None);
-        device.free_memory(staging_buffer_memory, None);
-    }
+    setup.defer(move |d| {
+        destroy_buffers(d, &[staging_buffer], &[staging_buffer_memory]);
+    });
 
 	Ok((texture_image, texture_image_memory))
 }
@@ -222,7 +215,10 @@ pub fn create_texture_image_view(
         texture_image,
         vk::Format::R8G8B8A8_SRGB,
         vk::ImageAspectFlags::COLOR,
+        vk::ImageViewType::_2D,
+        0,
         mip_levels,
+        1,
     )?;
 
 	Ok(texture_image_view)
@@ -290,6 +286,7 @@ pub fn generate_mipmaps(
     width: u32,
     height: u32,
     mip_levels: u32,
+    layer_count: u32,
 ) -> Result<()> {
     if !supports_linear_blitting(instance, physical_device, format) {
         return Err(anyhow!("Texture image format does not support linear blitting!"));
@@ -298,7 +295,7 @@ pub fn generate_mipmaps(
     let subresource = vk::ImageSubresourceRange::builder()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .base_array_layer(0)
-        .layer_count(1)
+        .layer_count(layer_count)
         .level_count(1);
 
     let mut barrier = vk::ImageMemoryBarrier::builder()
@@ -333,13 +330,13 @@ pub fn generate_mipmaps(
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .mip_level(i - 1)
             .base_array_layer(0)
-            .layer_count(1);
+            .layer_count(layer_count);
 
         let dst_subresource = vk::ImageSubresourceLayers::builder()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .mip_level(i)
             .base_array_layer(0)
-            .layer_count(1);
+            .layer_count(layer_count);
 
         let blit = vk::ImageBlit::builder()
             .src_offsets([

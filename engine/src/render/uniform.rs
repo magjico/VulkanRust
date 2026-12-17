@@ -1,5 +1,7 @@
 use std::mem::offset_of;
 
+use vulkanalia::prelude::v1_0::*;
+
 use crate::math::*;
 use crate::scene::{Material, Camera};
 use crate::constants::CORRECTION;
@@ -50,7 +52,8 @@ impl UniformBufferObject {
     // TODO: pass all raw argument into a struct RenderParams
     pub fn from_camera(
         camera: &Camera,
-        aspect_ratio: f32
+        aspect_ratio: f32,
+        mip_levels: u32,
     ) -> Self {
         let view = camera.get_view_matrix();
 
@@ -71,7 +74,7 @@ impl UniformBufferObject {
             cam_pos,
             exposure: 4.5,
             gamma: 2.2,
-            prefiltered_cube_mip_levels: 1.0,
+            prefiltered_cube_mip_levels: (mip_levels - 1) as f32,
             scale_ibl_ambient: 1.0
         }
     }
@@ -129,4 +132,22 @@ impl PushConstants {
 
     #[inline]
     pub fn get_frag_size() -> u32 { size_of::<PushConstants>() as u32 - Self::get_frag_offset() }
+
+    /// The two ranges this struct occupies: the node matrix in the vertex stage,
+    /// the material parameters in the fragment stage.
+    pub fn get_ranges() -> [vk::PushConstantRange; 2] {
+        let frag_offset = Self::get_frag_offset();
+        let frag_size = Self::get_frag_size();
+
+        [
+            *vk::PushConstantRange::builder()
+                .stage_flags(vk::ShaderStageFlags::VERTEX)
+                .offset(0)
+                .size(frag_offset),
+            *vk::PushConstantRange::builder()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .offset(frag_offset)
+                .size(frag_size)
+        ]
+    }
 }

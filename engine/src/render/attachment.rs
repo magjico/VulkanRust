@@ -2,26 +2,10 @@ use anyhow::Result;
 
 use vulkanalia::prelude::v1_0::*;
 
-use crate::resources::{create_image, create_image_view, get_supported_format};
+use crate::resources::{ImageResource, ImageBuilder, create_image_view, get_supported_format};
 
 #[derive(Debug)]
-pub struct AttachmentImage {
-	pub vk_image: vk::Image,
-	pub vk_image_memory: vk::DeviceMemory,
-	pub vk_image_view: vk::ImageView,
-}
-
-impl AttachmentImage {
-	#[allow(unsafe_op_in_unsafe_fn)]
-    pub unsafe fn destroy(&self, device: &Device) {
-		device.destroy_image_view(self.vk_image_view, None);
-        device.free_memory(self.vk_image_memory, None);
-        device.destroy_image(self.vk_image, None);
-	}
-}
-
-#[derive(Debug)]
-pub struct ColorAttachment(AttachmentImage);
+pub struct ColorAttachment(ImageResource);
 
 impl ColorAttachment {
 	/// Create a 3-color attachment:
@@ -44,28 +28,26 @@ impl ColorAttachment {
         samples_count: vk::SampleCountFlags,
         vk_format: vk::Format,  
 	) -> Result<Self> {
-		let (vk_image, vk_image_memory) = create_image(
-			instance,
-			device,
-			physical_device,
-			vk::Extent3D { width: extent_width, height: extent_height, depth: 1},
-			1,
-			samples_count, 
-			vk_format,
-			vk::ImageTiling::OPTIMAL,
-			vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
-			vk::MemoryPropertyFlags::DEVICE_LOCAL
-		)?;
+		let (vk_image, vk_image_memory) = ImageBuilder::new(
+				vk::Extent3D { width: extent_width, height: extent_height, depth: 1},
+				vk_format,
+				vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+			)
+			.samples(samples_count)
+			.build(instance, device, physical_device)?;
 
 		let vk_image_view = create_image_view(
 			device,
 			vk_image,
 			vk_format,
 			vk::ImageAspectFlags::COLOR,
-			1
+			vk::ImageViewType::_2D,
+			0,
+			1,
+			1,
 		)?;
 
-		Ok(Self(AttachmentImage {
+		Ok(Self(ImageResource {
 				vk_image,
 				vk_image_memory,
 				vk_image_view
@@ -83,12 +65,12 @@ impl ColorAttachment {
 	}
 
 	#[inline]
-	pub fn attachment(&self) -> &AttachmentImage { &self.0 }
+	pub fn attachment(&self) -> &ImageResource { &self.0 }
 }
 
 #[derive(Debug)]
 pub struct DepthAttachment {
-	pub attachment: AttachmentImage,
+	pub attachment: ImageResource,
 	pub vk_format: vk::Format,
 }
 
@@ -113,23 +95,27 @@ impl DepthAttachment {
 	) -> Result<Self> {
 		let vk_format = DepthAttachment::get_depth_format(instance, physical_device)?;
 
-		let (vk_image, vk_image_memory) = create_image(
-			instance,
+		let (vk_image, vk_image_memory) = ImageBuilder::new(
+				vk::Extent3D { width: extent_width, height: extent_height, depth: 1 },
+				vk_format,
+				vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+			)
+			.samples(samples_count)
+			.build(instance, device, physical_device)?;
+
+    	let vk_image_view = create_image_view(
 			device,
-			physical_device,
-			vk::Extent3D { width: extent_width, height: extent_height, depth: 1 },
-			1,
-			samples_count,
+			vk_image,
 			vk_format,
-			vk::ImageTiling::OPTIMAL,
-			vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-			vk::MemoryPropertyFlags::DEVICE_LOCAL
+			vk::ImageAspectFlags::DEPTH,
+			vk::ImageViewType::_2D,
+			0,
+			1,
+			1,
 		)?;
 
-    	let vk_image_view = create_image_view(device, vk_image, vk_format, vk::ImageAspectFlags::DEPTH, 1)?;
-
 		Ok(Self {
-			attachment: AttachmentImage { vk_image, vk_image_memory, vk_image_view },
+			attachment: ImageResource { vk_image, vk_image_memory, vk_image_view },
 			vk_format
 		})
 	}

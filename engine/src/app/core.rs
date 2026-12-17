@@ -33,9 +33,7 @@ use crate::scene::{
 	SkinningBuffer,
 	InstanceBuffer,
 };
-use crate::setup::{
-	init_ecs_context,
-};
+use crate::setup::init_ecs_context;
 use crate::constants::{
 	DEVICE_EXTENSIONS,
 	INPUT_PATH,
@@ -247,6 +245,7 @@ impl App {
         let ubo = UniformBufferObject::from_camera(
 			&self.data.persistent.camera,
 			self.data.transient.swapchain.vk_extent.width as f32 / self.data.transient.swapchain.vk_extent.height as f32,
+			self.data.persistent.pre_cubemap.mip_levels
 		);
 
 		unsafe { self.data.persistent.uniform_buffers.write(&self.device, image_index, &ubo)? };
@@ -256,6 +255,7 @@ impl App {
             &self.device,
 			&mut self.ecs_context,
             &self.data.persistent.graphic_pipeline,
+			&self.data.persistent.skybox_pipeline,
             &self.data.persistent.geometry_buffer,
             &self.data.transient.swapchain,
             &self.data.transient.color_attachment,

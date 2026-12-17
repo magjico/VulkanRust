@@ -1,5 +1,9 @@
 use std::fmt::Display;
 
+use vulkanalia::prelude::v1_0::*;
+
+pub type DeletionQueue = Vec<Box<dyn FnOnce(&Device)>>;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NodeId(pub usize);
 

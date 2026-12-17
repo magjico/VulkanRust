@@ -11,6 +11,7 @@ use crate::gpu::{
 	create_global_descriptor_set_layout,
 	create_material_descriptor_set_layout,
 	create_storage_descriptor_set_layout,
+    create_skybox_descriptor_set_layout,
 };
 use crate::scene::{
 	ECSContext,
@@ -45,8 +46,9 @@ use crate::type_safety::{
 /// - **Set 1**. The five PBR textures of a material: base color, metallic-roughness, normal, occlusion and emissive + One PBR sampler. Rebound whenever the material changes.
 /// - **Set 2**. Joint matrix SSBO shared by every skinned instance. Bound once per frame.
 /// - **Set 3**. Per-instance world matrices and skinning offsets, indexed by `gl_InstanceIndex`. Bound once per frame.
+/// - **Set 4**. Layout of the skybox pass's own set: the environment cubemap and its sampler.
 #[derive(Debug)]
-pub struct DescriptorLayouts([vk::DescriptorSetLayout; 4]);
+pub struct DescriptorLayouts([vk::DescriptorSetLayout; 5]);
 
 impl DescriptorLayouts {
 	pub fn new(device: &Device) -> Result<Self> {
@@ -54,8 +56,10 @@ impl DescriptorLayouts {
         let material_set_layout = create_material_descriptor_set_layout(device)?;
         let skin_set_layout = create_storage_descriptor_set_layout(device)?;
         let instance_set_layout = create_storage_descriptor_set_layout(device)?;
+        
+        let skybox_set_layout = create_skybox_descriptor_set_layout(device)?;
 
-		Ok(Self([global_set_layout, material_set_layout, skin_set_layout, instance_set_layout]))
+		Ok(Self([global_set_layout, material_set_layout, skin_set_layout, instance_set_layout, skybox_set_layout]))
 	}
 
 	/// `global_set_layout` (**Set 0**). Camera and PBR uniforms (binding 0) plus the light SSBO (binding 1). Bound once per frame.
@@ -66,8 +70,10 @@ impl DescriptorLayouts {
     #[inline] pub fn skin(&self)		-> vk::DescriptorSetLayout { self.0[2] }
 	/// `instance_set_layout` (**Set 3**). Per-instance world matrices and skinning offsets, indexed by `gl_InstanceIndex`. Bound once per frame.
     #[inline] pub fn instance(&self)	-> vk::DescriptorSetLayout { self.0[3] }
-
-	#[inline] pub fn as_slice(&self) -> &[vk::DescriptorSetLayout] { &self.0 }
+    /// `skybox_set_layout` (**Set 4**). Layout of the skybox pass's own set: the environment cubemap and its sampler.
+    #[inline] pub fn skybox(&self)      -> vk::DescriptorSetLayout { self.0[4] }
+    /// The four sets of the PBR pipeline, in binding order.
+	#[inline] pub fn pbr_slice(&self) -> &[vk::DescriptorSetLayout] { &self.0[..4] }
 
     /// ## Safety
     ///
@@ -76,10 +82,9 @@ impl DescriptorLayouts {
 	#[rustfmt::skip]
     #[allow(unsafe_op_in_unsafe_fn)]
     pub unsafe fn destroy(&self, device: &Device) {
-        device.destroy_descriptor_set_layout(self.global(), None);
-        device.destroy_descriptor_set_layout(self.material(), None);
-        device.destroy_descriptor_set_layout(self.skin(), None);
-        device.destroy_descriptor_set_layout(self.instance(), None);
+        for layout in self.0 {
+            device.destroy_descriptor_set_layout(layout, None);
+        }
     }
 }
 // endregion
@@ -100,6 +105,7 @@ impl DescriptorLayouts {
 /// - `material_descriptor_sets` ( Vec<[vk::DescriptorSet]> ) - One set per material, across all loaded models concatenated in [ModelId] order. Indexed by [MaterialSetId].
 /// - `skinning_descriptor_set` ( [vk::DescriptorSet] ) - Single set pointing at the [SkinningBuffer]. Instances select their joint range through a per-instance offset.
 /// - `instance_descriptor_set` ( [vk::DescriptorSet] ) - Single set pointing at the [InstanceBuffer]. Instances are addressed through `firstInstance`.
+/// - `skybox_descriptor_set` ( [vk::DescriptorSet] ) - Single set of the skybox pass, holding the environment cubemap and its sampler.
 #[derive(Debug)]
 pub struct Descriptors {
     pub descriptor_pool:			vk::DescriptorPool,
@@ -107,6 +113,7 @@ pub struct Descriptors {
     pub material_descriptor_sets:	Vec<vk::DescriptorSet>,
     pub skinning_descriptor_set:	vk::DescriptorSet,
 	pub instance_descriptor_set:	vk::DescriptorSet,
+    pub skybox_descriptor_set:      vk::DescriptorSet,
 }
 
 impl Descriptors {
@@ -120,6 +127,10 @@ impl Descriptors {
         texture_sampler:            vk::Sampler,
 		models:						&ModelsStorage,
         light_buffer:				&LightBuffer,
+        env_cubemap_view:           vk::ImageView,
+        irr_view:                   vk::ImageView,
+        pre_view:                   vk::ImageView,
+        brdf_lut_view:              vk::ImageView,
         images_count:				usize,
     ) -> Result<Self> {
 		let materials: Vec<&Material> = models.iter()
@@ -146,6 +157,10 @@ impl Descriptors {
             descriptor_pool,
             uniform_buffers,
             light_buffer,
+            irr_view,
+            pre_view,
+            brdf_lut_view,
+            texture_sampler
         )?;
 
         let material_descriptor_sets = create_material_descriptor_sets(
@@ -172,12 +187,21 @@ impl Descriptors {
 			instance_buffer.storage()
 		)?;
 
+        let skybox_descriptor_set = create_skybox_descriptor_set(
+            device,
+            descriptor_layouts.skybox(),
+            descriptor_pool,
+            env_cubemap_view,
+            texture_sampler
+        )?;
+
         Ok(Self {
 			descriptor_pool,
 			global_descriptor_sets,
 			material_descriptor_sets,
 			skinning_descriptor_set,
-			instance_descriptor_set
+			instance_descriptor_set,
+            skybox_descriptor_set,
 		})
 	}
 
@@ -231,17 +255,18 @@ fn create_descriptor_pool(
     swapchain_images_count: u32,
     materials_count: u32,
 ) -> Result<vk::DescriptorPool> {
+    // TODO: pass all the count var. into function arg.
     let ubo_size = vk::DescriptorPoolSize::builder()
         .type_(vk::DescriptorType::UNIFORM_BUFFER)
         .descriptor_count(swapchain_images_count);
 
     let sampled_image_size = vk::DescriptorPoolSize::builder()
         .type_(vk::DescriptorType::SAMPLED_IMAGE)
-        .descriptor_count(materials_count * 5);
+        .descriptor_count(materials_count * 5 + 1 + swapchain_images_count); // +1 for the cubemap skybox
 
     let sampler_size = vk::DescriptorPoolSize::builder()
         .type_(vk::DescriptorType::SAMPLER)
-        .descriptor_count(materials_count);
+        .descriptor_count(materials_count + 1 + swapchain_images_count); // +1 for the cubemap skybox
 
     let ssbo_size = vk::DescriptorPoolSize::builder()
         .type_(vk::DescriptorType::STORAGE_BUFFER)
@@ -254,27 +279,32 @@ fn create_descriptor_pool(
     let pool_sizes = &[ubo_size, sampled_image_size, sampler_size, ssbo_size];
     let info = vk::DescriptorPoolCreateInfo::builder()
         .pool_sizes(pool_sizes)
-        .max_sets(swapchain_images_count + materials_count + 1 + 1);
+        .max_sets(swapchain_images_count + materials_count + 1 + 1 + 1);
 
     let descriptor_pool = unsafe { device.create_descriptor_pool(&info, None)? };
 
     Ok(descriptor_pool)
 }
 
-/// Allocates and writes one set 0 descriptor per swapchain image.
+/// Allocates and writes the per-frame global sets: camera uniforms, the scene's
+/// lights, and the three IBL maps with their sampler.
 ///
-/// Each set points at that image's uniform buffer (binding 0) and at the shared
-/// light buffer (binding 1). One set per image is required because the uniform
-/// buffers are themselves duplicated per image.
+/// One set per swapchain image, since the uniform buffer rotates with the frames
+/// in flight. Everything else is the same handle in every set and the environment
+/// does not change at runtime.
 ///
 /// ## Arguments
 ///
 /// - `device` ( &[Device] ) - The Vulkan device.
-/// - `swapchain_images_count` ( `usize` ) - Number of swapchain images, and therefore of sets to allocate.
-/// - `global_set_layout` ( [vk::DescriptorSetLayout] ) - See [create_global_descriptor_set_layout].
-/// - `descriptor_pool` ( [vk::DescriptorPool] ) - See [create_descriptor_pool].
-/// - `uniform_buffers` ( &\[[vk::Buffer]] ) - One uniform buffer per swapchain image, in matching order.
-/// - `light_buffer` ( &[LightBuffer] ) - Shared light SSBO, referenced by every set.
+/// - `swapchain_images_count` ( `usize` ) - How many sets to allocate, one per image.
+/// - `global_set_layout` ( [vk::DescriptorSetLayout] ) - Layout describing the six bindings.
+/// - `descriptor_pool` ( [vk::DescriptorPool] ) - Pool the sets are allocated from.
+/// - `uniform_buffers` ( &\[[vk::Buffer]] ) - One uniform buffer per swapchain image, in the same order.
+/// - `light_buffer` ( &[LightBuffer] ) - Storage buffer holding the scene's lights.
+/// - `irradiance_view` ( [vk::ImageView] ) - Cube view of the diffuse irradiance map.
+/// - `prefiltered_view` ( [vk::ImageView] ) - Cube view of the prefiltered specular map, all mip levels.
+/// - `brdf_lut_view` ( [vk::ImageView] ) - 2D view of the pre-integrated BRDF.
+/// - `env_sampler` ( [vk::Sampler] ) - Sampler the three IBL maps are read with.
 ///
 /// ## Returns
 ///
@@ -286,6 +316,10 @@ fn create_global_descriptor_sets(
     descriptor_pool: vk::DescriptorPool,
     uniform_buffers: &[vk::Buffer],
     light_buffer: &LightBuffer,
+    irr_view: vk::ImageView,
+    pre_view: vk::ImageView,
+    brdf_lut_view: vk::ImageView,
+    sampler: vk::Sampler,
 ) -> Result<Vec<vk::DescriptorSet>> {
     let layouts = vec![global_set_layout; swapchain_images_count];
 
@@ -296,30 +330,72 @@ fn create_global_descriptor_sets(
     // to return
     let descriptor_sets = unsafe { device.allocate_descriptor_sets(&info)? };
 
+    let irr_info = &[*vk::DescriptorImageInfo::builder()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(irr_view)
+    ];
+
+    let pre_info = &[*vk::DescriptorImageInfo::builder()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(pre_view)
+    ];
+
+    let brdf_lut_info = &[*vk::DescriptorImageInfo::builder()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(brdf_lut_view)
+    ];
+
+    let env_sampler_info = &[*vk::DescriptorImageInfo::builder()
+        .sampler(sampler)
+    ];
+
     for i in 0..swapchain_images_count {
         let ubo_info = &[*vk::DescriptorBufferInfo::builder()
             .buffer(uniform_buffers[i])
             .offset(0)
             .range(size_of::<UniformBufferObject>() as u64)];
-        let ubo_write = vk::WriteDescriptorSet::builder()
-            .dst_set(descriptor_sets[i])
-            .dst_binding(0)
-            .dst_array_element(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(ubo_info);
 
         let light_info = &[*vk::DescriptorBufferInfo::builder()
             .buffer(light_buffer.buffer)
             .offset(0)
             .range((light_buffer.max_lights * size_of::<Light>()) as u64)];
-        let light_write = vk::WriteDescriptorSet::builder()
-            .dst_set(descriptor_sets[i])
-            .dst_binding(1)
-            .dst_array_element(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(light_info);
 
-        unsafe { device.update_descriptor_sets(&[ubo_write, light_write], &[] as &[vk::CopyDescriptorSet]) };
+        let descriptor_writes = &[
+            *vk::WriteDescriptorSet::builder()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(0)
+                .dst_array_element(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(ubo_info),
+            *vk::WriteDescriptorSet::builder()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(1)
+                .dst_array_element(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(light_info),
+            *vk::WriteDescriptorSet::builder()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(irr_info),
+            *vk::WriteDescriptorSet::builder()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(env_sampler_info),
+            *vk::WriteDescriptorSet::builder()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(pre_info),
+            *vk::WriteDescriptorSet::builder()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(brdf_lut_info),
+        ];
+
+        unsafe { device.update_descriptor_sets(descriptor_writes, &[] as &[vk::CopyDescriptorSet]) };
     }
 
     Ok(descriptor_sets)
@@ -448,4 +524,142 @@ fn create_storage_descriptor_set(
 
     Ok(descriptor_set)
 }
+
+pub fn create_storage_image_descriptor_set(
+    device:             &Device,
+    descriptor_layout:  vk::DescriptorSetLayout,
+    descriptor_pool:    vk::DescriptorPool,
+    image_view:         vk::ImageView,
+) -> Result<vk::DescriptorSet> {
+    let layouts = &[descriptor_layout];
+    let info = vk::DescriptorSetAllocateInfo::builder()
+        .descriptor_pool(descriptor_pool)
+        .set_layouts(layouts);
+
+    let descriptor_set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
+
+    let image_info = &[
+        *vk::DescriptorImageInfo::builder()
+            .image_layout(vk::ImageLayout::GENERAL)
+            .image_view(image_view)
+    ];
+
+    let write = vk::WriteDescriptorSet::builder()
+        .dst_set(descriptor_set)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+        .image_info(image_info);
+
+    unsafe { device.update_descriptor_sets(&[write], &[] as &[vk::CopyDescriptorSet]) };
+    Ok(descriptor_set)
+}
+
+pub fn create_image_to_image_descriptor_set(
+    device:             &Device,
+    descriptor_layout:  vk::DescriptorSetLayout,
+    descriptor_pool:    vk::DescriptorPool,
+    image_src_view:     vk::ImageView,
+    image_sampler:      vk::Sampler,
+    image_view:         vk::ImageView,
+) -> Result<vk::DescriptorSet> {
+    let layouts = &[descriptor_layout];
+    let info = vk::DescriptorSetAllocateInfo::builder()
+        .descriptor_pool(descriptor_pool)
+        .set_layouts(layouts);
+
+    let descriptor_set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
+
+    let img_src_info = &[
+        *vk::DescriptorImageInfo::builder()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(image_src_view)
+    ];
+    let sampler_info = &[
+        *vk::DescriptorImageInfo::builder()
+            .sampler(image_sampler)
+    ];
+    let img_dst_info = &[
+        *vk::DescriptorImageInfo::builder()
+            .image_layout(vk::ImageLayout::GENERAL)
+            .image_view(image_view)
+    ];
+
+    let writes = &[
+        *vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(img_src_info),
+        *vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(sampler_info),
+        *vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(img_dst_info),
+    ];
+
+    unsafe { device.update_descriptor_sets(writes, &[] as &[vk::CopyDescriptorSet]) };
+    Ok(descriptor_set)
+}
+
+/// Allocates and writes the set the skybox pass samples its cubemap through.
+///
+/// ## Arguments
+///
+/// - `device` ( &[Device] ) - The Vulkan device.
+/// - `set_layout` ( [vk::DescriptorSetLayout] ) - Layout describing the two bindings.
+/// - `descriptor_pool` ( [vk::DescriptorPool] ) - Pool the set is allocated from.
+/// - `cubemap_view` ( [vk::ImageView] ) - Cube view of the environment map, in `SHADER_READ_ONLY_OPTIMAL`.
+/// - `sampler` ( [vk::Sampler] ) - Sampler the cubemap is read with.
+///
+/// ## Returns
+///
+/// - `Result<`[vk::DescriptorSet]`>`.
+fn create_skybox_descriptor_set(
+    device:             &Device,
+    descriptor_layout:	vk::DescriptorSetLayout,
+    descriptor_pool:    vk::DescriptorPool,
+    cubemap_view:       vk::ImageView,
+    sampler:        vk::Sampler,
+) -> Result<vk::DescriptorSet> {
+    let layouts = &[descriptor_layout];
+    let info = vk::DescriptorSetAllocateInfo::builder()
+        .descriptor_pool(descriptor_pool)
+        .set_layouts(layouts);
+
+    let descriptor_set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
+
+    let cubemap_info = &[
+        *vk::DescriptorImageInfo::builder()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image_view(cubemap_view)
+    ];
+
+    let sampler_info = &[
+        *vk::DescriptorImageInfo::builder()
+            .sampler(sampler)
+    ];
+
+    let writes = &[
+        *vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(cubemap_info),
+        *vk::WriteDescriptorSet::builder()
+            .dst_set(descriptor_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(sampler_info)
+    ];
+
+    unsafe { device.update_descriptor_sets(writes, &[] as &[vk::CopyDescriptorSet]) };
+
+    Ok(descriptor_set)
+}
+
 // endregion

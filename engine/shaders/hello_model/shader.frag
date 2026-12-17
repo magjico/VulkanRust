@@ -23,6 +23,11 @@ layout(set = 0, binding = 1) readonly buffer Lights {
 	Light lights[];
 };
 
+layout(set = 0, binding = 2) uniform textureCube irradianceMap;
+layout(set = 0, binding = 3) uniform sampler envSampler;
+layout(set = 0, binding = 4) uniform textureCube prefilteredMap;
+layout(set = 0, binding = 5) uniform texture2D brdfLut;
+
 // Take a look at create_material_descriptor_set_layout in shader.rs
 layout(set = 1, binding = 0) uniform texture2D textures[5];
 layout(set = 1, binding = 1) uniform sampler texSampler;
@@ -47,7 +52,7 @@ layout(push_constant) uniform PushConstants {
     int emissiveTextureSet;						// Texture coordinate set for emission							(offset 116)
 	float alphaMask;							// Whether to use alpha masking									(offset 120)
     float alphaMaskCutoff;						// Alpha threshold for masking									(offset 124)
-	// Total: 116 bytes / 128 bytes used (112 + 4).
+	// Total: 128 bytes / 128 bytes used.
 } pcs;
 
 // Take a look at the out vector inside shader.vert
@@ -178,6 +183,24 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0)
 }
 
 /*
+	* Fresnel for image-based lighting.
+	*
+	* The plain Schlick approximation assumes one light direction. With an
+	* environment, a rough surface reflects from a whole lobe, so the response
+	* must fall off less sharply — otherwise indirect Fresnel comes out too strong
+	* on rough dielectrics. Clamping F0 against (1 - roughness) does that.
+	*
+	* @param cosTheta : dot(Normal, View)
+	* @param F0: base reflectivity
+	* @param roughness: material roughness [0, 1]
+	* @return the Fresnel reflectivity for each RGB channel.
+*/
+vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness)
+{
+	return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - cosTheta, 5.0);
+}
+
+/*
 	* ACES tonemapping — for PBR
 */
 vec3 ACESFilm(vec3 x) {
@@ -237,7 +260,7 @@ void main()
 		vec3 L = toLight / dist;
 
 		// not computing unseen elements
-		float NdotL = max(dot(N, L), 0.0);
+		float NdotL = dot(N, L);
 		if (NdotL <= 0) continue; 
 
 		float attenuation 	= dist * dist;
@@ -264,8 +287,20 @@ void main()
 		Lo += (kD * baseColor.rgb / PI + specular) * radiance * NdotL;
 	}
 
-	vec3 ambient = vec3(0.03) * baseColor.rgb * ao;
-	vec3 color = ambient + Lo; // + emissive;
+	vec3 kS_ibl = fresnelSchlickRoughness(NdotV, F0, roughness);
+	vec3 kD_ibl = (vec3(1.0) - kS_ibl) * (1.0 - metallic);
+	vec3 irradiance = texture(samplerCube(irradianceMap, envSampler), N).rgb;
+
+	vec3 R = reflect(-V, N);
+	float lod = roughness * ubo.prefilteredCubMipLevels;
+
+	vec3 prefilteredColor = textureLod(samplerCube(prefilteredMap, envSampler), R, lod).rgb;
+	vec2 envBRDF = texture(sampler2D(brdfLut, envSampler), vec2(NdotV, roughness)).rg;
+	vec3 specular = prefilteredColor * (kS_ibl * envBRDF.x + envBRDF.y);
+
+	vec3 ambient = (kD_ibl * irradiance * baseColor.rgb + specular) * ao * ubo.scaleIBLAmbient;
+
+	vec3 color = ambient + Lo + emissive;
 	color = ACESFilm(color * ubo.exposure);
 
     outColor = vec4(color, baseColor.a);
