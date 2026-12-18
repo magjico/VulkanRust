@@ -230,7 +230,6 @@ pub fn create_texture_image_view(
 /// ## Arguments
 /// 
 /// - `device` (&[`Device`]) - Vulkan device.
-/// - `mip_levels` (`f32`) - Texture mipmap levels.
 /// 
 /// ## Returns
 /// 
@@ -257,6 +256,35 @@ pub fn create_texture_sampler(device: &Device) -> Result<vk::Sampler> {
     let texture_sampler = unsafe { device.create_sampler(&info, None)? };
 
     Ok(texture_sampler)
+}
+
+/// Sampler for the IBL maps and the BRDF LUT.
+///
+/// Identical to the texture sampler except for the address mode: the LUT is a
+/// lookup table, not a tiled texture, so its edges must clamp rather than wrap.
+/// 
+/// ## Arguments
+/// 
+/// - `device` (&[`Device`]) - Vulkan device.
+/// 
+/// ## Returns
+/// 
+/// - Result<[`vk::Sampler`]>.
+/// ```
+pub fn create_ibl_sampler(device: &Device) -> Result<vk::Sampler> {
+    let info = vk::SamplerCreateInfo::builder()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .min_lod(0.0)
+        .max_lod(vk::LOD_CLAMP_NONE);
+
+    let ibl_sampler = unsafe { device.create_sampler(&info, None)? };
+
+    Ok(ibl_sampler)
 }
 
 /// Generate the number of mipmaps ask for a given texture image.

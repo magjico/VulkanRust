@@ -32,6 +32,25 @@ use crate::type_safety::{
 	MaterialSetId
 };
 
+// region refactored structs
+/// The three precomputed maps the PBR fragment shader samples, with their sampler.
+///
+/// ## Fields
+///
+/// - `irr_view` ([vk::ImageView]): the diffuse convolution, read by the PBR shader.
+/// - `pre_view` ([vk::ImageView]): the GGX convolution, one roughness level per mip.
+/// - `brdf_lut_view` ([vk::ImageView]): the split-sum scale and bias on F0.
+/// - `sampler` ([vk::Sampler]): shared by all three views.
+///     Also used for the skybox cubemap, where the address mode is irrelevant
+///     since Vulkan always filters cube maps seamlessly.
+pub struct IBLMaps {
+    pub irr_view: vk::ImageView,
+    pub pre_view: vk::ImageView,
+    pub brdf_lut_view: vk::ImageView,
+    pub sampler: vk::Sampler,
+}
+// endregion
+
 // region Descriptor Layouts
 /// Layouts describing the four descriptor sets bound by the graphics pipeline.
 ///
@@ -128,9 +147,7 @@ impl Descriptors {
 		models:						&ModelsStorage,
         light_buffer:				&LightBuffer,
         env_cubemap_view:           vk::ImageView,
-        irr_view:                   vk::ImageView,
-        pre_view:                   vk::ImageView,
-        brdf_lut_view:              vk::ImageView,
+        ibl_maps:                   &IBLMaps,
         images_count:				usize,
     ) -> Result<Self> {
 		let materials: Vec<&Material> = models.iter()
@@ -157,10 +174,7 @@ impl Descriptors {
             descriptor_pool,
             uniform_buffers,
             light_buffer,
-            irr_view,
-            pre_view,
-            brdf_lut_view,
-            texture_sampler
+            ibl_maps,
         )?;
 
         let material_descriptor_sets = create_material_descriptor_sets(
@@ -192,7 +206,7 @@ impl Descriptors {
             descriptor_layouts.skybox(),
             descriptor_pool,
             env_cubemap_view,
-            texture_sampler
+            ibl_maps.sampler,
         )?;
 
         Ok(Self {
@@ -304,7 +318,7 @@ fn create_descriptor_pool(
 /// - `irradiance_view` ( [vk::ImageView] ) - Cube view of the diffuse irradiance map.
 /// - `prefiltered_view` ( [vk::ImageView] ) - Cube view of the prefiltered specular map, all mip levels.
 /// - `brdf_lut_view` ( [vk::ImageView] ) - 2D view of the pre-integrated BRDF.
-/// - `env_sampler` ( [vk::Sampler] ) - Sampler the three IBL maps are read with.
+/// - `sampler` ( [vk::Sampler] ) - Sampler the three IBL maps are read with.
 ///
 /// ## Returns
 ///
@@ -316,10 +330,7 @@ fn create_global_descriptor_sets(
     descriptor_pool: vk::DescriptorPool,
     uniform_buffers: &[vk::Buffer],
     light_buffer: &LightBuffer,
-    irr_view: vk::ImageView,
-    pre_view: vk::ImageView,
-    brdf_lut_view: vk::ImageView,
-    sampler: vk::Sampler,
+    ibl_maps: &IBLMaps,
 ) -> Result<Vec<vk::DescriptorSet>> {
     let layouts = vec![global_set_layout; swapchain_images_count];
 
@@ -332,21 +343,21 @@ fn create_global_descriptor_sets(
 
     let irr_info = &[*vk::DescriptorImageInfo::builder()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(irr_view)
+        .image_view(ibl_maps.irr_view)
     ];
 
     let pre_info = &[*vk::DescriptorImageInfo::builder()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(pre_view)
+        .image_view(ibl_maps.pre_view)
     ];
 
     let brdf_lut_info = &[*vk::DescriptorImageInfo::builder()
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .image_view(brdf_lut_view)
+        .image_view(ibl_maps.brdf_lut_view)
     ];
 
     let env_sampler_info = &[*vk::DescriptorImageInfo::builder()
-        .sampler(sampler)
+        .sampler(ibl_maps.sampler)
     ];
 
     for i in 0..swapchain_images_count {

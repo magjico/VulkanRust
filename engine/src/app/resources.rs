@@ -11,7 +11,24 @@ use crate::gpu::{
     GPUContext,
 };
 use crate::render::{
-	BRDFLut, ColorAttachment, CommandRecorder, Cubemap, DepthAttachment, DescriptorLayouts, Descriptors, PushConstants, Swapchain, TextureData, TexturesStorage, create_texture_sampler, generate_environment, generate_irradiance, generate_lut, generate_prefiltered,
+	BRDFLut,
+	ColorAttachment,
+	CommandRecorder,
+	Cubemap,
+	DepthAttachment,
+	DescriptorLayouts,
+	Descriptors,
+	PushConstants,
+	Swapchain,
+	TextureData,
+	TexturesStorage,
+	IBLMaps,
+	create_texture_sampler,
+	create_ibl_sampler,
+	generate_environment,
+	generate_irradiance,
+	generate_lut,
+	generate_prefiltered,
 };
 use crate::resources::{
 	FrameSync,
@@ -176,6 +193,7 @@ pub struct Persistent {
 	pub geometry_buffer:			GeometryBuffer,
 	pub textures:					TexturesStorage,
 	pub texture_sampler:			vk::Sampler,
+	pub ibl_sampler:				vk::Sampler,
 	pub default_texture:			TextureData,
 	pub camera:						Camera,
 	pub light_buffer:				LightBuffer,
@@ -257,6 +275,7 @@ impl Persistent {
 		)?;
 
 		let texture_sampler = create_texture_sampler(device)?;
+		let ibl_sampler = create_ibl_sampler(device)?;
 
 		let default_texture = create_default_texture(
 			instance,
@@ -337,6 +356,13 @@ impl Persistent {
 			gpu.physical_device
 		)?;
 
+		let ibl_maps = IBLMaps {
+			brdf_lut_view: brdf_lut.0.vk_image_view,
+			irr_view: irr_cubemap.resource.vk_image_view,
+			pre_view: pre_cubemap.resource.vk_image_view,
+			sampler: ibl_sampler,
+		};
+
 		let descriptors = Descriptors::new(
 			device,
 			ecs_context,
@@ -348,9 +374,7 @@ impl Persistent {
 			&models,
 			&light_buffer,
 			env_cubemap.resource.vk_image_view,
-			irr_cubemap.resource.vk_image_view,
-			pre_cubemap.resource.vk_image_view,
-			brdf_lut.0.vk_image_view,
+			&ibl_maps,
 			swapchain_images_count
 		)?;
 
@@ -390,6 +414,7 @@ impl Persistent {
 			geometry_buffer,
 			textures,
 			texture_sampler,
+			ibl_sampler,
 			default_texture,
 			camera,
 			light_buffer,
@@ -412,6 +437,7 @@ impl Persistent {
 		self.brdf_lut.destroy(device);
 		self.textures.destroy(device);
 		device.destroy_sampler(self.texture_sampler, None);
+		device.destroy_sampler(self.ibl_sampler, None);
 		self.default_texture.destroy(device);
 		self.light_buffer.destroy(device);
 		self.descriptors.destroy(device);
